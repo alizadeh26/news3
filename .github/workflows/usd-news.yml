@@ -1,0 +1,52 @@
+name: USD news → Telegram
+
+# هر ۱۵ دقیقه (UTC) اجرا می‌شود؛ از تب Actions می‌توانی دستی هم اجرایش کنی.
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: usd-news-bot
+  cancel-in-progress: false
+
+jobs:
+  post-news:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: دریافت کد
+        uses: actions/checkout@v4
+
+      - name: بررسی فیدها و ارسال به تلگرام
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          # برای اینکه در اجرای اول هم خبرهای موجود فرستاده شوند، خط بعدی را از کامنت دربیاور:
+          # SEND_EXISTING: "1"
+          # برای فعال‌کردن خلاصه‌ی روزانه‌ی تقویم اقتصادی، این دو خط را از کامنت دربیاور:
+          # CALENDAR_DIGEST: "true"
+          # CALENDAR_HOUR: "8"
+        run: |
+          if [ "$SEND_EXISTING" = "1" ]; then
+            python3 usd_news_bot.py --once --send-existing
+          else
+            python3 usd_news_bot.py --once
+          fi
+
+      - name: ذخیره‌ی وضعیت خبرهای ارسال‌شده
+        run: |
+          git config user.name  "usd-news-bot"
+          git config user.email "usd-news-bot@users.noreply.github.com"
+          git add seen.json 2>/dev/null || true
+          if git diff --cached --quiet; then
+            echo "تغییری نبود؛ کامیت لازم نیست."
+          else
+            git commit -m "chore: update seen.json"
+            git pull --rebase --autostash -q || true
+            git push -q origin "HEAD:${{ github.ref_name }}" || \
+              (git pull --rebase --autostash -q && git push -q origin "HEAD:${{ github.ref_name }}")
+          fi
