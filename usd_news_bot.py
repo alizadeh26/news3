@@ -81,6 +81,7 @@ MAX_AGE_HOURS = float(cfg("MAX_AGE_HOURS", "12") or 12)
 SEND_DELAY_SECONDS = float(cfg("SEND_DELAY_SECONDS", "3") or 3)
 CALENDAR_DIGEST = cfg("CALENDAR_DIGEST", "false").lower() in ("1", "true", "yes", "on")
 CALENDAR_HOUR = int(cfg("CALENDAR_HOUR", "8") or 8)
+ANALYZE = cfg("ANALYZE", "true").lower() in ("1", "true", "yes", "on")
 TELEGRAM_API_BASE = cfg("TELEGRAM_API_BASE", "https://api.telegram.org").rstrip("/")
 STATE_FILE = Path(cfg("STATE_FILE")) if cfg("STATE_FILE") else BASE_DIR / "seen.json"
 
@@ -134,6 +135,109 @@ IMPORTANT_RE = re.compile(
     r"nfp|rate cut|rate hike|rate decision|interest rate decision|intervention|recession|tariffs?)\b",
     re.IGNORECASE,
 )
+
+
+# ─────────────────────── تحلیل خودکار خبر ───────────────────────
+# فهرست نشانهها: (الگوی regex، وزن، توضیح فارسی)
+# وزن مثبت = نیروی تقویتکنندهی دلار، وزن منفی = تضعیفکنندهی دلار
+# چون EURUSD یعنی «ارزش یورو به دلار»، تقویت دلار ⇒ فشار نزولی روی EURUSD و برعکس.
+USD_SIGNALS = [
+    # ── نشانههای تقویت دلار ──────────────────────────────────
+    (r"\b(?:fed|fomc|rate|rates|interest rate)\b[^.]{0,24}\b(?:hike|hikes|hiked|raise|raises|raised|tighten\w*)\b"
+     r"|\bhawkish\b|\bhike bets?\b|\bhigher[- ]for[- ]longer\b",
+     2.0, "سیاست انقباضی فدرالرزرو (نرخ بهره بالاتر)"),
+    (r"\binflation\b[^.]{0,24}\b(?:rise|rises|rose|rising|return\w*|accelerat\w*|jump\w*|hot|hotter|higher|sticky)\b"
+     r"|\bcpi\b[^.]{0,24}\b(?:rise|rises|rose|rising|hotter|higher|beat\w*|jump\w*)\b"
+     r"|\bhotter[- ]than[- ]expected\b|\binflation risks?\b[^.]{0,15}\bris\w+\b",
+     1.5, "تورم بالاتر از انتظار (فشار برای نرخ بهره بیشتر)"),
+    (r"\bbeats?\b|\bbeat (?:expectations?|forecasts?|estimates?)\b"
+     r"|\b(?:stronger|better)[- ]than[- ]expected\b"
+     r"|\bstrong (?:jobs|payrolls|data|gdp|retail|ism|pmi|economy)\b"
+     r"|\btops? (?:expectations?|forecasts?|estimates?)\b",
+     1.0, "دادههای اقتصادی قویتر از انتظار"),
+    (r"\byields?\b[^.]{0,25}\b(?:rise|rises|rose|rising|surge\w*|jump\w*|climb\w*|higher|above)\b",
+     1.0, "افزایش بازده اوراق خزانه آمریکا"),
+    (r"\bdollars?\b[^.]{0,25}\b(?:rise|rises|rose|rising|gain\w*|climb\w*|jump\w*|strengthen\w*|rall\w*"
+     r"|best (?:year|month|week|quarter|day|performance)|higher|firm\w*)\b"
+     r"|\bgreenback\b[^.]{0,20}\b(?:rise|rises|rose|rising|gain\w*|climb\w*|jump\w*|strengthen\w*|firm\w*)\b"
+     r"|\bdollar index\b[^.]{0,20}\b(?:rise|rises|rose|rising|higher|gain\w*)\b",
+     2.0, "قدرت گرفتن دلار (طبق متن خبر)"),
+    (r"\bjobless claims\b[^.]{0,20}\b(?:fall\w*|drop\w*|decline\w*|low|lowest)\b"
+     r"|\bclaims\b[^.]{0,15}\b(?:fall\w*|drop\w*|decline\w*)\b",
+     1.0, "کاهش تقاضای بیمه بیکاری (اشتغال قوی)"),
+    (r"\b(?:safe[- ]haven|risk[- ]off|flight to safety|risk aversion)\b"
+     r"|\bstocks\b[^.]{0,20}\b(?:fall|falls|fell|slide|slides|slid|plunge\w*|tumble\w*|drop\w*|sink\w*|lower|decline\w*)\b",
+     1.0, "ریسکگریزی بازار (تقاضای امن برای دلار)"),
+
+    # ── نشانههای تضعیف دلار ──────────────────────────────────
+    (r"\b(?:fed|fomc|rate|rates|interest rate)\b[^.]{0,24}\b(?:cut|cuts|cutting|lower\w*|eas(?:e|es|ed|ing))\b"
+     r"|\bdovish\b|\bcut bets?\b",
+     2.0, "سیاست انبساطی فدرالرزرو (نرخ بهره پایینتر)"),
+    (r"\binflation\b[^.]{0,24}\b(?:cool\w*|eas(?:e|es|ed|ing)|slow\w*|fall\w*|drop\w*|lower|moderat\w*)\b"
+     r"|\bcpi\b[^.]{0,24}\b(?:cool\w*|eas(?:e|es|ed|ing)|slow\w*|fall\w*|drop\w*|lower|miss\w*)\b"
+     r"|\bcooler[- ]than[- ]expected\b",
+     1.5, "تورم پایینتر از انتظار"),
+    (r"\bmisses?\b|\bmissed\b|\b(?:weaker|softer)[- ]than[- ]expected\b|\bdisappointing\b"
+     r"|\bweak (?:jobs|payrolls|data|gdp|retail|ism|pmi|economy)\b",
+     1.0, "دادههای اقتصادی ضعیفتر از انتظار"),
+    (r"\byields?\b[^.]{0,25}\b(?:fall|falls|fell|drop|drops|dropped|slide|slides|slid|decline\w*|lower|slip\w*)\b",
+     1.0, "کاهش بازده اوراق خزانه آمریکا"),
+    (r"\bdollars?\b[^.]{0,25}\b(?:fall|falls|fell|drop|drops|dropped|weak\w*|slide|slides|slid|decline\w*"
+     r"|slip\w*|lower|lose\w*|worst (?:year|month|week|quarter|day))\b"
+     r"|\bgreenback\b[^.]{0,20}\b(?:fall\w*|drop\w*|weak\w*|slide|slides|slid|decline\w*|slip\w*)\b",
+     2.0, "ضعیف شدن دلار (طبق متن خبر)"),
+    (r"\bjobless claims\b[^.]{0,20}\b(?:rise|rises|rose|rising|climb\w*|jump\w*)\b"
+     r"|\bclaims\b[^.]{0,15}\b(?:rise|rises|rose|climb\w*|jump\w*)\b",
+     1.0, "افزایش تقاضای بیمه بیکاری (اشتغال ضعیف)"),
+    (r"\b(?:risk[- ]on|risk appetite)\b"
+     r"|\bstocks\b[^.]{0,20}\b(?:rally|rallies|rallied|rise|rises|rose|surge\w*|gain\w*|higher|climb\w*)\b",
+     1.0, "افزایش ریسکپذیری (به ضرر دلار)"),
+    (r"\brecession\b|\bde[- ]?dollarization\b|\bsell(?:ing)? (?:the )?dollars?\b",
+     1.0, "نشانههای ضعف ساختاری / رکود"),
+]
+_USD_SIGNALS_C = [(re.compile(p, re.IGNORECASE), w, r) for p, w, r in USD_SIGNALS]
+
+
+def analyze_news(it: dict) -> dict:
+    """تحلیل ساده و خودکار متن خبر: اثر بر قدرت دلار و در نتیجه EURUSD"""
+    text = (it.get("title", "") + ". " + (it.get("summary") or "")).lower()
+    score = 0.0
+    up_reasons: list[tuple[float, str]] = []
+    down_reasons: list[tuple[float, str]] = []
+    for rx, weight, reason in _USD_SIGNALS_C:
+        if rx.search(text):
+            score += weight
+            (up_reasons if weight > 0 else down_reasons).append((weight, reason))
+
+    if score >= 1:
+        direction, reasons = "up", up_reasons
+    elif score <= -1:
+        direction, reasons = "down", down_reasons
+    else:
+        direction, reasons = "neutral", []
+
+    reasons = list(dict.fromkeys(r for _, r in sorted(reasons, key=lambda x: -abs(x[0]))))[:2]
+    mixed = direction == "neutral" and bool(up_reasons and down_reasons)
+    return {"score": round(score, 1), "direction": direction, "reasons": reasons, "mixed": mixed}
+
+
+def format_analysis(it: dict) -> str:
+    a = analyze_news(it)
+    lines = ["📊 <b>تحلیل خودکار خبر</b>"]
+    if a["direction"] == "up":
+        lines.append("• اثر بر دلار: 🔼 تقویت دلار")
+        lines.append("• اثر بر EURUSD: 🔽 نزولی (فشار فروش)")
+    elif a["direction"] == "down":
+        lines.append("• اثر بر دلار: 🔽 تضعیف دلار")
+        lines.append("• اثر بر EURUSD: 🔼 صعودی")
+    else:
+        note = " (نشانههای متناقض)" if a["mixed"] else ""
+        lines.append(f"• اثر بر دلار: ➖ خنثی / نامشخص{note}")
+        lines.append("• اثر بر EURUSD: ➖ جهت مشخصی ندارد")
+    if a["reasons"]:
+        lines.append("• نشانه‌ها: " + "، ".join(a["reasons"]))
+    lines.append("⚠️ تحلیل ماشینیِ مبتنی بر واژه‌های خبر است؛ توصیه‌ی معاملاتی نیست.")
+    return "\n".join(lines)
 
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -342,6 +446,9 @@ def build_message(it: dict) -> str:
         if len(summary) > 280:
             summary = summary[:280].rsplit(" ", 1)[0] + "…"
         lines += ["", html.escape(summary)]
+
+    if ANALYZE:
+        lines += ["", format_analysis(it)]
 
     link = html.escape(it["link"], quote=True)
     lines += ["", f'📰 {html.escape(it["source"])} — <a href="{link}">مشاهده‌ی خبر</a>']
