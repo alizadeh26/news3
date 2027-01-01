@@ -25,16 +25,13 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          # برای اینکه در اجرای اول هم خبرهای موجود فرستاده شوند، خط بعدی را از کامنت دربیاور
           # برای فعال‌کردن خلاصه‌ی روزانه‌ی تقویم اقتصادی، این دو خط را از کامنت دربیاور:
           # CALENDAR_DIGEST: "true"
           # CALENDAR_HOUR: "8"
-        run: |
-          if [ "$SEND_EXISTING" = "1" ]; then
-            python3 usd_news_bot.py --once --send-existing
-          else
-            python3 usd_news_bot.py --once
-          fi
+        # --send-existing یعنی: اگر seen.json وجود نداشت (اجرای اول یا بعد از پاک شدن)،
+        # به‌جای ثبت بی‌صدا، تا ۸ خبر از ۱۲ ساعت اخیر را همین الان بفرست.
+        # اگر seen.json موجود باشد، این گزینه اثری ندارد و فقط خبرهای تازه فرستاده می‌شوند.
+        run: python3 usd_news_bot.py --once --send-existing
 
       - name: ذخیره‌ی وضعیت خبرهای ارسال‌شده
         run: |
